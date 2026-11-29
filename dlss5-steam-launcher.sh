@@ -14,7 +14,7 @@
 # See README.md in this folder for the full manual.
 set -euo pipefail
 
-VERSION='1.1.0'
+VERSION='1.2.0'
 PROG=${0##*/}
 
 # ------------------------------------------------------------------ pins ---
@@ -53,6 +53,9 @@ declare -A GAME_NOTE=(
     ['292030']='D3D12 Remastered build, native DLSS via Streamline; the NR pass runs on the upscaler route; the RED pre-launcher window still appears despite --launcher-skip — click Play, then enter the game world'
     ['1371980']='Unity IL2CPP with D3D12Core and native DLSS; not on the Retoque measured list (verify with launch --verify)'
 )
+# launch command for scanned installs that ship their own launcher (the
+# registry `launch` fact, e.g. 'legendary launch <app>')
+declare -A GAME_LAUNCH_CMD=()
 TOOL_APPIDS=' 228980 1493710 4183110 1628350 1391110 '
 
 # ------------------------------------------------ epic games (EGL v2) ---
@@ -585,6 +588,10 @@ Commands:
                                 game: source<TAB>id<TAB>title<TAB>state<TAB>exedir
                                 (for the tray app; states: eligible, installed,
                                 excluded, owned, tool)
+  scan [steam|epic]            Discover installed games (Steam manifests, Epic
+                                roots, legendary, EGL v1 .item manifests) and
+                                register the ones the table does not know in
+                                the games registry; prunes vanished installs
   doctor [appid]                Environment checks (GPU, driver, Wineland,
                                 Epic Games Launcher v2, pins)
   setup <appid> [options]       Install / update the DLSS 5 NR override in a game
@@ -615,6 +622,12 @@ Environment:
                           Games Launcher's defaultInstallDir, then ~/Games)
   DLSS5_EGLV2_DIR         Epic Games Launcher v2 data dir (default:
                           $DEFAULT_EGLV2_DATA)
+  DLSS5_LEGENDARY_DIR     legendary config dir with installed.json (default:
+                          ~/.config/legendary, heroic's legendary dirs)
+  DLSS5_EPIC_PREFIXES     Wine prefixes holding EGL v1 .item manifests, ':'
+                          separated (default: ~/.wine, Steam compatdata pfx)
+  DLSS5_GAMES_REGISTRY    Games registry written by scan (default:
+                          ~/.local/share/dlss5-launcher/games.tsv)
   DLSS5_COMPONENTS_DIR    Components cache (default: $DEFAULT_COMPONENTS_DIR)
 EOF
     exit "${1:-0}"
@@ -746,6 +759,11 @@ epic_roots() { # game install roots, one per line (DLSS5_EPIC_ROOTS overrides)
 
 epic_gamedir_for() { # $1 = 'epic:app' -> install dir (empty + rc 1 when absent)
     local key=$1 folder root
+    if [[ -n ${GAME_ABS_DIR[$key]:-} ]] && [[ -d ${GAME_ABS_DIR[$key]} ]]; then
+        # an absolute install dir from the games registry (scan-found)
+        printf '%s\n' "${GAME_ABS_DIR[$key]}"
+        return 0
+    fi
     folder=${EPIC_GAME_DIR[$key]:-}
     [[ -n $folder ]] || return 1
     while IFS= read -r root; do
@@ -789,11 +807,84 @@ epic_cross_check() { # warn when the EGL v2 cache holds items missing from the t
     done < <(epic_cache_appnames)
 }
 
+epic_cache_titles() { # 'app<TAB>title' rows from the EGL v2 library cache
+    local lib
+    lib=$(find "$(eglv2_data)/cache/prod/account" -maxdepth 2 -name library-cache.json 2>/dev/null | head -n1)
+    [[ -n $lib ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$lib" 2>/dev/null <<'PYEOF' || return 0
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    for item in data.get('items', []):
+        app = (item.get('appId') or {}).get('appName')
+        if app:
+            print('%s\t%s' % (app, item.get('title') or ''))
+except Exception:
+    pass
+PYEOF
+    return 0
+}
+
+# ------------------------------------------------- scan games registry ---
+# `scan` records every game it finds in this registry (TSV: id, field, value)
+# and load_registry folds the rows back into the per-game maps on every run,
+# so scanned games are first-class citizens: setup, status, preset, restore
+# and launch all work on them. Rows for games the scan cannot find are kept
+# (hand edits survive); fields: title dir exedir exename exclude note launch.
+registry_path() { # registry file (DLSS5_GAMES_REGISTRY overrides)
+    printf '%s\n' "${DLSS5_GAMES_REGISTRY:-$HOME/.local/share/dlss5-launcher/games.tsv}"
+}
+
+declare -A GAME_ABS_DIR=() # registry id -> absolute install dir
+declare -A REG_ROWS=()     # 'id<TAB>field' -> value, the loaded registry
+
+load_registry() { # fold the registry rows into the per-game maps
+    local reg id field value
+    REG_ROWS=()
+    GAME_ABS_DIR=()
+    reg=$(registry_path)
+    [[ -f $reg ]] || return 0
+    while IFS=$'\t' read -r id field value; do
+        if [[ $id == '#'* || -z $id ]]; then continue; fi
+        REG_ROWS[$id$'\t'$field]=$value
+        case $field in
+            title)   if is_epic "$id"; then EPIC_GAME_TITLE[$id]=$value; fi ;;
+            dir)     if [[ $value == /* ]]; then GAME_ABS_DIR[$id]=$value; fi ;;
+            exedir)  GAME_EXE_SUBDIR[$id]=$value ;;
+            exename) GAME_EXE_NAME[$id]=$value ;;
+            exclude) GAME_EXCLUDE_REASON[$id]=$value ;;
+            note)    GAME_NOTE[$id]=$value ;;
+            launch)  GAME_LAUNCH_CMD[$id]=$value ;;
+        esac
+    done < "$reg"
+    return 0
+}
+
+registry_games() { # registry ids with an install dir registered, one per line
+    local k id
+    local -A seen=()
+    for k in "${!REG_ROWS[@]}"; do
+        id=${k%%$'\t'*}
+        if [[ -n ${REG_ROWS[$id$'\t'dir]:-} ]]; then seen[$id]=1; fi
+    done
+    if (( ${#seen[@]} == 0 )); then return 0; fi
+    printf '%s\n' "${!seen[@]}" | LC_ALL=C sort
+    return 0
+}
+
 # ------------------------------------------------------------- exe dir ----
 resolve_exedir() { # $1 = appid, $2 = game dir -> exe folder
     local appid=$1 gamedir=$2 sub
     if [[ -n ${GAME_EXE_SUBDIR[$appid]:-} ]]; then
         sub=${GAME_EXE_SUBDIR[$appid]}
+        if [[ $sub == /* ]]; then
+            # an absolute exe dir from the games registry (scan-found)
+            [[ -d $sub ]] ||
+                die 1 "registered exe folder '$sub' no longer exists (game moved? re-run scan)"
+            printf '%s\n' "$sub"
+            return 0
+        fi
         [[ -d $gamedir/$sub ]] ||
             die 1 "expected exe folder '$sub' not found under $gamedir (game updated?)"
         printf '%s\n' "$gamedir/$sub"
@@ -814,6 +905,172 @@ resolve_exedir() { # $1 = appid, $2 = game dir -> exe folder
     [[ -n $best ]] ||
         die 1 "no game executable found under $gamedir; pass --exedir explicitly"
     printf '%s\n' "$best"
+}
+
+# ----------------------------------------------------------- detectors ---
+# Fact-finders shared by `scan` (each works on any game dir).
+title_key() { # $1 title or folder -> lowercase alphanumerics, for matching
+    printf '%s\n' "$1" | tr -cd '[:alnum:]' | tr '[:upper:]' '[:lower:]'
+}
+
+anticheat_in_dir() { # $1 game dir -> markers found, or rc 1 when clean
+    local d=$1 p hit=''
+    for p in EasyAntiCheat EasyAntiCheat_EOS BattlEye BattlEye_EOS AntiCheat; do
+        if [[ -d $d/$p ]]; then hit="$hit $p"; fi
+    done
+    while IFS= read -r p; do
+        hit="$hit $(basename "$p")"
+    done < <(find "$d" -maxdepth 3 -type f \
+        \( -iname '*anticheat*.sys' -o -iname '*anticheat*.exe' -o -iname '*anticheat*.dll' \
+        -o -iname 'battleye*.sys' -o -iname 'battleye*.exe' -o -iname 'beservice*.exe' \
+        -o -iname 'bedaisy.sys' -o -iname 'eac*.sys' -o -iname 'eac*.exe' \) 2>/dev/null | LC_ALL=C sort)
+    if [[ -z $hit ]]; then return 1; fi
+    printf '%s\n' "${hit# }"
+    return 0
+}
+
+upscalers_in_dir() { # $1 game dir $2 exe dir -> the upscaler stack found, or -
+    local d=$1 f name out='-'
+    if [[ -n $2 && -d $2 ]]; then d=$2; fi
+    while IFS= read -r f; do
+        name=$(basename "$f" | tr '[:upper:]' '[:lower:]')
+        case $name in
+            *dlss*|*ngx*|*nvidia*) out=dlss ;;
+            *streamline*|sl.*) out=streamline ;;
+            *fsr*|*fidelityfx*) out=fsr ;;
+            *xess*|*xeturc*) out=xess ;;
+        esac
+        if [[ $out == dlss ]]; then break; fi
+    done < <(find "$d" -maxdepth 2 -type f \( -iname '*.dll' -o -iname '*.so' \) 2>/dev/null | LC_ALL=C sort)
+    printf '%s\n' "$out"
+    return 0
+}
+
+detect_exename() { # $1 game dir $2 title -> the game's own exe name
+    local d=$1 key f name size best='' big=0
+    key=$(title_key "$2")
+    local -a exes=()
+    while IFS= read -r f; do
+        exes+=("$f")
+    done < <(find "$d" -maxdepth 3 -type f -iname '*.exe' ! -iname '*crash*' ! -iname '*setup*' \
+        ! -iname '*installer*' ! -iname '*unins*' ! -iname '*redist*' 2>/dev/null | LC_ALL=C sort)
+    for f in "${exes[@]:-}"; do
+        if [[ -z $f ]]; then continue; fi
+        name=$(basename "$f" | tr -d ' ')
+        if [[ -n $key && $(title_key "${name%.exe}") == "$key" ]]; then
+            printf '%s\n' "$name"
+            return 0
+        fi
+    done
+    for f in "${exes[@]:-}"; do
+        if [[ -z $f ]]; then continue; fi
+        size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        if (( size > big )); then big=$size; best=$(basename "$f" | tr -d ' '); fi
+    done
+    if [[ -n $best ]]; then printf '%s\n' "$best"; fi
+    return 0
+}
+
+# ------------------------------------------------------------ legendary ---
+# Games installed by legendary (github.com/derrod/legendary) or Heroic keep
+# an installed.json in their config dir; each gets a `launch` fact so the
+# launcher runs them through legendary itself. DLSS5_LEGENDARY_DIR overrides.
+legendary_dirs() { # candidate legendary config dirs, one per line
+    if [[ -n ${DLSS5_LEGENDARY_DIR:-} ]]; then
+        printf '%s\n' "$DLSS5_LEGENDARY_DIR"
+        return 0
+    fi
+    local d
+    for d in "$HOME/.config/legendary" "${XDG_CONFIG_HOME:-$HOME/.config}/legendary" \
+             "$HOME/.config/heroic/legendary" "$HOME/.local/share/heroic/legendary" \
+             "$HOME/.config/heroic"; do
+        if [[ -d $d ]]; then printf '%s\n' "$d"; fi
+    done
+    return 0
+}
+
+legendary_installed() { # 'app<TAB>title<TAB>path' rows from every installed.json
+    local d
+    command -v python3 >/dev/null 2>&1 || return 0
+    while IFS= read -r d; do
+        [[ -n $d ]] || continue
+        if [[ -f $d/installed.json ]]; then
+            python3 - "$d/installed.json" 2>/dev/null <<'PYEOF' || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    for app in sorted(data):
+        g = data[app] or {}
+        print('%s\t%s\t%s' % (app, g.get('title') or app, g.get('install_path') or ''))
+except Exception:
+    pass
+PYEOF
+        fi
+    done < <(legendary_dirs)
+    return 0
+}
+
+# ---------------------------------------------------------- EGL v1 items ---
+# The Windows Epic Games Launcher (v1) writes a .item manifest per game into
+# a wine prefix; InstallLocation is a Windows path the prefix's dosdevices
+# maps onto the unix tree. DLSS5_EPIC_PREFIXES overrides the prefix list
+# (':'-separated).
+egl_prefixes() { # wine prefixes that may hold EGL v1 data, one per line
+    if [[ -n ${DLSS5_EPIC_PREFIXES:-} ]]; then
+        tr ':' '\n' <<<"$DLSS5_EPIC_PREFIXES"
+        return 0
+    fi
+    local root
+    printf '%s\n' "$HOME/.wine"
+    if root=$(steam_root 2>/dev/null); then
+        find "$root/steamapps/compatdata" -maxdepth 2 -type d -name pfx 2>/dev/null
+    fi
+    return 0
+}
+
+egl1_games() { # 'app<TAB>title<TAB>dir<TAB>exedir<TAB>exename' rows from .item
+    local pfx
+    command -v python3 >/dev/null 2>&1 || return 0
+    while IFS= read -r pfx; do
+        [[ -n $pfx ]] || continue
+        if [[ -d $pfx/drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests ]]; then
+            python3 - "$pfx" 2>/dev/null <<'PYEOF' || true
+import json, os, sys
+pfx = sys.argv[1]
+mdir = os.path.join(pfx, 'drive_c', 'ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests')
+def to_unix(win):
+    if not win or len(win) < 3 or win[1] != ':':
+        return ''
+    dd = os.path.join(pfx, 'dosdevices', win[0].lower() + ':')
+    if not os.path.isdir(dd):
+        return ''
+    return os.path.realpath(os.path.join(dd, win[3:].replace('\\', '/')))
+try:
+    for name in sorted(os.listdir(mdir)):
+        if not name.endswith('.item'):
+            continue
+        try:
+            m = json.load(open(os.path.join(mdir, name)))
+        except Exception:
+            continue
+        app = m.get('AppName') or ''
+        if not app:
+            continue
+        title = m.get('DisplayName') or app
+        loc = m.get('InstallLocation') or ''
+        lex = m.get('LaunchExecutable') or ''
+        gdir = to_unix(loc)
+        exedir = to_unix(loc + '\\' + lex) if lex else ''
+        if exedir:
+            exedir = os.path.dirname(exedir)
+        exename = os.path.basename(lex.replace('\\', '/')) if lex else ''
+        print('%s\t%s\t%s\t%s\t%s' % (app, title, gdir, exedir, exename))
+except Exception:
+    pass
+PYEOF
+        fi
+    done < <(egl_prefixes)
+    return 0
 }
 
 # ------------------------------------------------------------------ ini ----
@@ -1189,6 +1446,23 @@ cmd_doctor() {
         fi
     done < <(epic_list_keys)
     say "Epic games: $ecount installed of ${#EPIC_GAME_TITLE[@]} owned (table as of 2026-11-22)"
+    # ---- scan sources: registry, legendary, EGL v1 .item manifests ----
+    local reg reggames lcount eitems
+    reg=$(registry_path)
+    reggames=$(registry_games | wc -l)
+    if [[ -f $reg ]]; then
+        say "registry  : $reg ($(grep -vc '^#' "$reg" 2>/dev/null || true) rows, $reggames game(s))"
+    else
+        say "registry  : $reg (none yet — run scan to build it)"
+    fi
+    lcount=$(legendary_installed | wc -l)
+    if command -v legendary >/dev/null 2>&1; then
+        say "legendary: $(command -v legendary) — $lcount game(s) installed"
+    else
+        say "legendary: not on PATH — $lcount game(s) found via its config dirs"
+    fi
+    eitems=$(egl1_games | wc -l)
+    say "EGL items : $eitems v1 .item manifest(s) under the wine prefixes ($(egl_prefixes | tr '\n' ' '))"
     if [[ -n $appid ]]; then
         hr
         status_one "$appid"
@@ -1502,7 +1776,13 @@ cmd_launch() {
         warn "no override installed for $GAME_NAME — launching the game as-is"
     fi
     local started=$(date +%s)
-    if is_epic "$appid"; then
+    if [[ -n ${GAME_LAUNCH_CMD[$appid]:-} ]]; then
+        # a scanned install with its own launcher (e.g. legendary)
+        local -a lcmd=()
+        read -r -a lcmd <<<"${GAME_LAUNCH_CMD[$appid]}"
+        say "[+] launching $GAME_NAME via ${lcmd[0]} (scanned command: ${GAME_LAUNCH_CMD[$appid]})"
+        nohup "${lcmd[@]}" >/dev/null 2>&1 &
+    elif is_epic "$appid"; then
         # EGL v2 URL scheme: com.epicgames.launcher://apps/<appName>
         local app url bin
         app=$(epic_app "$appid")
@@ -1600,8 +1880,211 @@ cmd_launch() {
     [[ $verdict == running || $verdict == model-loaded ]]
 }
 
+# ------------------------------------------------------------- scan -------
+# `scan` walks the Steam library, the Epic install roots, legendary and the
+# EGL v1 .item manifests, prints a catalog of every game found, and records
+# the ones the hardcoded tables do not know in the games registry so every
+# command works on them. Re-running scan refreshes facts and prunes installs
+# that have vanished; rows for games it cannot find are kept.
+declare -A SCAN_FACTS=() # 'id<TAB>field' -> freshly detected value
+declare -A SCAN_DISC=()  # id -> discovery source (steam/cache/legendary/egl1)
+
+scan_fact() { # scan_fact <id> <field> <value> — record one detected fact
+    SCAN_FACTS[$1$'\t'$2]=$3
+}
+
+scan_assess() { # scan_assess <id> <source> <dir> [title] [launch]
+    # record one discovered install and detect its exe dir, exe name and
+    # anti-cheat exclusion; the facts land in SCAN_FACTS for the merge
+    local id=$1 dir=$3 title=${4:-} launch=${5:-}
+    local exedir exename ac
+    SCAN_DISC[$id]=$2
+    scan_fact "$id" dir "$dir"
+    if [[ -n $title ]]; then scan_fact "$id" title "$title"; fi
+    if [[ -n $launch ]]; then scan_fact "$id" launch "$launch"; fi
+    exedir=$(resolve_exedir_quiet "$id" "$dir")
+    if [[ $exedir == '-' && -n ${REG_ROWS[$id$'\t'exedir]:-} ]]; then
+        # a stale exe dir from an earlier scan: re-detect from the tree
+        unset "GAME_EXE_SUBDIR[$id]" 2>/dev/null || true
+        exedir=$(resolve_exedir_quiet "$id" "$dir")
+    fi
+    if [[ $exedir != '-' ]]; then
+        scan_fact "$id" exedir "$exedir"
+        exename=${GAME_EXE_NAME[$id]:-}
+        if [[ -z $exename ]]; then
+            exename=$(detect_exename "$dir" "${title:-${dir##*/}}")
+        fi
+        if [[ -n $exename ]]; then scan_fact "$id" exename "$exename"; fi
+    fi
+    if ac=$(anticheat_in_dir "$dir"); then
+        # a table-stated exclusion always stands; a registry one is refreshed
+        if [[ -z ${GAME_EXCLUDE_REASON[$id]:-} || -n ${REG_ROWS[$id$'\t'exclude]:-} ]]; then
+            scan_fact "$id" exclude "kernel anti-cheat present in the install (scan: $ac) — a proxy DLL can trigger a ban"
+        fi
+    fi
+    return 0
+}
+
+scan_write_registry() { # merge the facts into the registry; prune the gone
+    local reg k id field val d
+    local -A out=() ids=() old_ids=() dead=()
+    local -a pruned=() added=() order=()
+    reg=$(registry_path)
+    for k in "${!REG_ROWS[@]}"; do
+        id=${k%%$'\t'*}; field=${k#*$'\t'}
+        if [[ $field == exclude && -n ${SCAN_DISC[$id]:-} \
+              && -z ${SCAN_FACTS[$id$'\t'exclude]:-} ]]; then
+            continue # the scan refreshes exclusions it owns
+        fi
+        out[$k]=${REG_ROWS[$k]}
+    done
+    for k in "${!SCAN_FACTS[@]}"; do out[$k]=${SCAN_FACTS[$k]}; done
+    for k in "${!out[@]}"; do ids[${k%%$'\t'*}]=1; done
+    for k in "${!REG_ROWS[@]}"; do old_ids[${k%%$'\t'*}]=1; done
+    for id in "${!ids[@]}"; do
+        d=${out[$id$'\t'dir]:-}
+        if [[ -z ${SCAN_DISC[$id]:-} && -n $d && ! -d $d ]]; then
+            dead[$id]=1
+            pruned+=("$id")
+        fi
+    done
+    for id in "${!SCAN_DISC[@]}"; do
+        if [[ -z ${old_ids[$id]:-} ]]; then added+=("$id"); fi
+    done
+    while IFS= read -r id; do
+        if [[ -z $id || -n ${dead[$id]:-} ]]; then continue; fi
+        order+=("$id")
+    done < <(printf '%s\n' "${!ids[@]}" | LC_ALL=C sort)
+    mkdir -p "$(dirname "$reg")"
+    {
+        printf '# dlss5-steam-launcher games registry - managed by `scan`\n'
+        printf '# fields: title dir exedir exename exclude note launch\n'
+        for id in "${order[@]:-}"; do
+            if [[ -z $id ]]; then continue; fi
+            for field in title dir exedir exename exclude note launch; do
+                val=${out[$id$'\t'$field]:-}
+                if [[ -n $val ]]; then printf '%s\t%s\t%s\n' "$id" "$field" "$val"; fi
+            done
+        done
+    } > "$reg"
+    local plist=${pruned[*]:-}
+    say "registry  : $reg"
+    if (( ${#added[@]} )); then
+        say "added     : ${#added[@]} game(s) — ${added[*]}"
+    else
+        say 'added     : 0 game(s) (everything found was already known)'
+    fi
+    say "pruned    : ${#pruned[@]} game(s)${plist:+ — $plist}"
+    return 0
+}
+
+scan_flags() { # $1 game dir $2 exe dir -> 'ac dlss' style flags or '-'
+    local f='' ac ups
+    if ac=$(anticheat_in_dir "$1" 2>/dev/null); then f="ac $f"; fi
+    ups=$(upscalers_in_dir "$1" "$2")
+    if [[ $ups != - ]]; then f="$ups $f"; fi
+    printf '%s\n' "${f:--}"
+    return 0
+}
+
+cmd_scan() { # scan [steam|epic] — catalog the libraries, register the new
+    local store=${1:-all}
+    case $store in
+        steam|epic|all) ;;
+        *) die 1 "scan: unknown store '$store' (expected steam or epic)" ;;
+    esac
+    local root lib m appid name installdir dir k flags exedir
+    say "== $PROG $VERSION scan =="
+    if [[ $store != epic ]]; then
+        # ---- Steam: every installed appmanifest ----
+        if root=$(steam_root); then
+            say "Steam root: $root"
+            hr
+            printf '%-10s %-34s %-9s %s\n' APPID GAME FLAGS 'EXE DIR'
+            while IFS= read -r m; do
+                appid=$(basename "$m" .acf); appid=${appid#appmanifest_}
+                if [[ $TOOL_APPIDS == *" $appid "* ]]; then continue; fi
+                name=$(acf_value "$m" name)
+                installdir=$(acf_value "$m" installdir)
+                lib=$(dirname "$(dirname "$m")")
+                dir="$lib/steamapps/common/$installdir"
+                if [[ ! -d $dir ]]; then continue; fi
+                scan_assess "$appid" steam "$dir" "$name"
+                exedir=${SCAN_FACTS[$appid$'\t'exedir]:-'-'}
+                flags=$(scan_flags "$dir" "$exedir")
+                printf '%-10s %-34s %-9s %s\n' "$appid" "${name:0:34}" "$flags" "$exedir"
+            done < <(find_root_manifests "$root")
+            hr
+        else
+            warn 'no Steam root found (set DLSS5_STEAM_ROOT?)'
+        fi
+    fi
+    if [[ $store != steam ]]; then
+        # ---- Epic: table installs, root folders, legendary, EGL v1 ----
+        say "Epic roots: $(epic_roots | tr '\n' ' ')"
+        hr
+        printf '%-43s %-34s %-9s %s\n' ID TITLE SOURCE 'DIR'
+        local -A covered=() cache_app=() cache_title=() table_key=()
+        local ekey capp ctitle tk f r
+        while IFS= read -r ekey; do
+            if [[ -n ${EPIC_GAME_SKIP[$ekey]:-} ]]; then continue; fi
+            if dir=$(epic_gamedir_for "$ekey"); then
+                covered[$dir]=1
+                printf '%-43s %-34s %-9s %s\n' "$ekey" \
+                    "${EPIC_GAME_TITLE[$ekey]:0:34}" table "$dir"
+            fi
+        done < <(epic_list_keys)
+        while IFS=$'\t' read -r capp ctitle; do
+            if [[ -z $capp ]]; then continue; fi
+            tk=$(title_key "${ctitle:-$capp}")
+            cache_app[$tk]=$capp
+            cache_title[$tk]=$ctitle
+        done < <(epic_cache_titles)
+        for ekey in "${!EPIC_GAME_TITLE[@]}"; do
+            table_key[$(title_key "${EPIC_GAME_TITLE[$ekey]}")]=$ekey
+        done
+        while IFS= read -r r; do
+            if [[ -z $r ]]; then continue; fi
+            for f in "$r"/*; do
+                if [[ ! -d $f ]]; then continue; fi
+                if [[ -n ${covered[$f]:-} ]]; then continue; fi
+                tk=$(title_key "${f##*/}")
+                if [[ -n ${cache_app[$tk]:-} ]]; then
+                    scan_assess "epic:${cache_app[$tk]}" cache "$f" "${cache_title[$tk]:-${cache_app[$tk]}}"
+                    printf '%-43s %-34s %-9s %s\n' "epic:${cache_app[$tk]}" \
+                        "${cache_title[$tk]:-${cache_app[$tk]}}" cache "$f"
+                elif [[ -n ${table_key[$tk]:-} ]]; then
+                    ekey=${table_key[$tk]}
+                    scan_assess "$ekey" cache "$f" "${EPIC_GAME_TITLE[$ekey]}"
+                    printf '%-43s %-34s %-9s %s\n' "$ekey" \
+                        "${EPIC_GAME_TITLE[$ekey]}" title "$f"
+                else
+                    warn "unidentified Epic install not added: $f (no owned title matches the folder name)"
+                fi
+            done
+        done < <(epic_roots)
+        while IFS=$'\t' read -r capp ctitle dir; do
+            if [[ -z $capp || -z $dir || ! -d $dir ]]; then continue; fi
+            scan_assess "epic:$capp" legendary "$dir" "$ctitle" "legendary launch $capp"
+            printf '%-43s %-34s %-9s %s\n' "epic:$capp" "${ctitle:0:34}" legendary "$dir"
+        done < <(legendary_installed)
+        local iexedir iexe
+        while IFS=$'\t' read -r capp ctitle dir iexedir iexe; do
+            if [[ -z $capp || -z $dir || ! -d $dir ]]; then continue; fi
+            scan_assess "epic:$capp" egl1 "$dir" "$ctitle"
+            if [[ -n $iexe ]]; then scan_fact "epic:$capp" exename "$iexe"; fi
+            if [[ -n $iexedir && -d $iexedir ]]; then scan_fact "epic:$capp" exedir "$iexedir"; fi
+            printf '%-43s %-34s %-9s %s\n' "epic:$capp" "${ctitle:0:34}" egl1 "$dir"
+        done < <(egl1_games)
+        hr
+    fi
+    scan_write_registry
+    return 0
+}
+
 # ------------------------------------------------------------------ main ---
 [[ $# -ge 1 ]] || usage 1
+load_registry # fold the scan registry (if any) into the game maps
 cmd=$1; shift
 case $cmd in
     list)    cmd_list "$@" ;;
@@ -1612,6 +2095,7 @@ case $cmd in
     status)  cmd_status "$@" ;;
     restore) [[ $# -ge 1 ]] || die 1 'restore: missing appid'; cmd_restore "$@" ;;
     launch)  [[ $# -ge 1 ]] || die 1 'launch: missing appid'; cmd_launch "$@" ;;
+    scan)    cmd_scan "$@" ;;
     -h|--help|help) usage 0 ;;
     --version) say "$PROG $VERSION"; exit 0 ;;
     *) usage 1 ;;

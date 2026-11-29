@@ -57,6 +57,8 @@ games without an upscaler. Games with DLSS, FSR 2/3 or XeSS all qualify.
 git clone https://github.com/DammianMiller/dlss5-steam-launcher.git
 cd dlss5-steam-launcher
 
+./dlss5-steam-launcher.sh scan                  # find installed Steam + Epic games
+                                               # and add them to this launcher
 ./dlss5-steam-launcher.sh list                 # library overview (Steam + Epic)
 ./dlss5-steam-launcher.sh doctor               # GPU, driver, Wineland, EGL v2, pins
 ./dlss5-steam-launcher.sh setup 292030         # The Witcher 3 (Remastered, Steam)
@@ -75,8 +77,9 @@ Games are addressed by Steam appid (e.g. `292030`) or, for Epic games, as
 
 | Command | What it does |
 | --- | --- |
+| `scan [steam\|epic]` | Discover every **installed** game in both libraries and add the ones the launcher does not know yet. Steam: every appmanifest. Epic: the install roots (folders matched against the EGL v2 library cache), EGL v1 `.item` manifests inside Wine/Proton prefixes, and legendary/Heroic `installed.json`. Each discovered game is assessed — kernel anti-cheat markers (EasyAntiCheat, BattlEye) auto-exclude it, and DLSS/FSR/XeSS/Streamline DLL evidence shows in the catalog's FLAGS column — and saved in the scan registry (`~/.local/share/dlss5-launcher/games.tsv`), which `setup`/`status`/`preset`/`restore`/`launch` and the tray then treat exactly like the built-in table. Re-running is safe: facts refresh, vanished installs are pruned, hand-written rows survive. |
 | `list [--tsv]` | Every app in the Steam and Epic libraries: game/tool, override state, compat tool (Steam), exe dir; excluded games and why. `--tsv` prints one line per game — `source<TAB>id<TAB>title<TAB>state<TAB>exedir` with states `eligible, installed, excluded, owned, tool` — for the tray app and scripts. |
-| `doctor [appid]` | GPU + driver checks (RTX 50, known-bad versions), driver Wine NGX DLLs, Wineland Proton presence, the Epic Games Launcher v2 (data dir, binary, URL handler, install roots), all component SHA pins, archive provenance pins, Steam state; `doctor 292030` appends that game's status. |
+| `doctor [appid]` | GPU + driver checks (RTX 50, known-bad versions), driver Wine NGX DLLs, Wineland Proton presence, the Epic Games Launcher v2 (data dir, binary, URL handler, install roots), the scan sources (registry rows, legendary installs, EGL v1 `.item` manifests), all component SHA pins, archive provenance pins, Steam state; `doctor 292030` appends that game's status. |
 | `setup <appid>` | Install or update the override: verify pins, run the Retoque deploy engine (`--enable-nr`), install the pinned NR model beside the exe, ensure `[DlssNr] Enabled=true` and `Preset=2`, check the game's compat tool. Idempotent — re-running updates in place. |
 | `refresh <appid>` | Alias for setup. Run it after a **driver upgrade** to refresh the deployed `_nvngx.dll` from the new driver. |
 | `preset A\|B <appid>` | Model weights: A = September (`Preset=1`), B = October, smaller and faster (`Preset=2`, default). Applies at the next game start. |
@@ -88,6 +91,51 @@ Setup options: `--exedir DIR` (skip exe-dir detection), `--proxy NAME`
 (default `dxgi.dll`), `--dry-run`, `--no-nvngx`, `--allow-online`,
 `--replace-foreign`, `--keep-reshade`, `--allow-second-proxy` — the last three
 map to the deploy engine's own conflict handling.
+
+## Scanning the libraries
+
+`scan` answers "which installed games can this launcher control?" without
+hand-maintaining the table:
+
+- **Steam**: every `appmanifest_*.acf` across every library folder, with the
+  exe-dir heuristic, plus two new assessments per game — kernel anti-cheat
+  markers (an `EasyAntiCheat`/`BattlEye` folder or driver binary auto-excludes
+  the game from the override unless `--allow-online`) and upscaler evidence
+  (`nvngx_dlss*`, Streamline `sl.*`, `ffx_*`, `libxess*` DLLs), shown in the
+  catalog's FLAGS column.
+- **Epic**: three discovery paths, so a game is found no matter which launcher
+  installed it —
+  1. **EGL v2 install roots** (the launcher's `defaultInstallDir`, then
+     `~/Games`): each install folder is matched to its `epic:<appName>` by the
+     EGL v2 library cache title;
+  2. **EGL v1 `.item` manifests** inside Wine/Proton prefixes
+     (`~/.wine`, Steam `compatdata/*/pfx`, or `DLSS5_EPIC_PREFIXES`), giving
+     the appName, title, install dir (Windows path mapped through the prefix's
+     `dosdevices`) and the true launch executable;
+  3. **legendary / Heroic** (`~/.config/legendary`, Heroic's legendary data
+     dirs under `~/.config/heroic` and `~/.local/share/heroic`, or
+     `DLSS5_LEGENDARY_DIR`): `installed.json` maps app names to
+     absolute install paths; such games keep a `legendary launch <app>`
+     command so `launch` uses legendary instead of the EGL URL scheme.
+- **The registry**: everything scan learns that the built-in table lacks is
+  written to `~/.local/share/dlss5-launcher/games.tsv` (one `id`, `field`, `value`
+  row per fact: title, dir, exedir, exename, exclude, note, launch) and folded
+  into the launcher at startup. From that moment the game is fully
+  controllable — `list` shows it, `setup` installs the pinned override,
+  `preset`/`status`/`restore`/`launch --verify` all work, and the tray offers
+  it. Nothing is written inside a game directory.
+- **Freshness**: re-running `scan` refreshes facts for games it re-finds and
+  prunes a game only when its registered install dir no longer exists;
+  hand-written registry rows are kept. An install folder that cannot be
+  identified to an Epic appName is reported, never added — the launcher does
+  not fabricate launch ids.
+
+```bash
+./dlss5-steam-launcher.sh scan          # both stores
+./dlss5-steam-launcher.sh scan epic     # Epic only
+./dlss5-steam-launcher.sh scan steam    # Steam only
+./dlss5-steam-launcher.sh list          # everything scan found is now listed
+```
 
 ## What gets installed, and how it is safe
 
@@ -138,7 +186,10 @@ cache so a new, unassessed purchase is flagged.
 - **Install roots**: the Epic launcher's `defaultInstallDir` (read from its
   `app-settings.json`; `~/Games` here), then `~/Games`. Override with
   `DLSS5_EPIC_ROOTS` (colon-separated). The data dir override is
-  `DLSS5_EGLV2_DIR`.
+  `DLSS5_EGLV2_DIR`. For `scan` the extra sources can be pinned too:
+  `DLSS5_LEGENDARY_DIR` (legendary config dir) and `DLSS5_EPIC_PREFIXES`
+  (wine prefixes holding EGL v1 `.item` manifests, colon-separated), and the
+  registry itself with `DLSS5_GAMES_REGISTRY`.
 - **Compat**: Epic games run under the EGL v2's own managed Proton runtime —
   there is no Steam compat-tool mapping to check, so `setup`/`status` report
   that instead of the Wineland line. The deploy engine, pins, model and
@@ -198,7 +249,9 @@ python3 dlss5-tray.py           # or run it directly
 
 - **Status bar icon** (top bar, "NR" badge): dropdown with per-game
   Launch / Launch + verify model / Refresh override, a Preset submenu
-  (model A or B) per game, Status, Doctor, List library, and Quit.
+  (model A or B) per game, Status, Doctor, List library, **Scan library
+  (Steam + Epic)** — which adds newly installed games to the menu and the
+  panel on the spot — and Quit.
 - **Control panel**: one card per game showing install state, compat tool,
   and current model, preset A/B radios, and Status / Launch / Verify /
   Refresh / Restore… buttons (Restore asks first). The bottom pane shows
@@ -206,7 +259,8 @@ python3 dlss5-tray.py           # or run it directly
 - The game list is not hardcoded: the tray reads `list --tsv` at startup and
   shows every game the launcher can act on (installed or eligible), Steam or
   Epic, in launcher order — so installing an Epic game makes it appear in the
-  tray on the next start.
+  tray on the next start, and **Scan library** makes it appear immediately
+  without a restart (the menu and the panel cards rebuild after the scan).
 - Requires Ubuntu's AppIndicators extension (default on; the icon is
   skipped with a note if absent) and `python3-gi` +
   `gir1.2-ayatanaappindicator3-0.1` (all stock on Ubuntu).
@@ -257,7 +311,16 @@ Launcher v2 data dir + install root (library cache, install folder, URL
 launch shim) — covering install, idempotent re-run, preset switching, status,
 the anti-cheat exclusion, the running-game and foreign-file refusals, the
 epic owned/excluded/skip/unknown refusals, and byte-exact restore round-trips
-(including a preserved user `OptiScaler.ini`).
+(including a preserved user `OptiScaler.ini`). The `scan` feature is covered
+as units (title folding, anti-cheat/upscaler/exe detection, registry loading
+and routing) and end-to-end: a cache-mapped untabled Epic install, a
+scan-detected anti-cheat exclusion, a legendary install with its launch
+command, an EGL v1 `.item` manifest mapped through `dosdevices`, and an
+unidentified folder that is reported but never added; the registry shape,
+idempotent re-scan, store filters, the prune of a vanished install, and a
+full setup→preset→status→restore round-trip on a scanned game. Every harness
+run pins `DLSS5_GAMES_REGISTRY` (and the legendary/prefix dirs) to the
+scratch dir, so no real library state ever leaks in.
 
 ```bash
 bash test-dlss5-launcher.sh   # exit 0 = all checks passed

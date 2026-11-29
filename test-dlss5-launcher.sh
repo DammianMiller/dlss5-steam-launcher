@@ -237,7 +237,9 @@ EEXE=$EROOT/DeathStranding
 
 run() { # run <args...> — invoke the launcher against the fake roots
     DLSS5_STEAM_ROOT=$FS DLSS5_EGLV2_DIR=$EPICD DLSS5_EPIC_ROOTS=$EROOT \
-    DLSS5_COMPONENTS_DIR=$COMPONENTS bash "$LAUNCHER" "$@"
+    DLSS5_LEGENDARY_DIR=$WORK/legendary DLSS5_EPIC_PREFIXES=$WORK/pfx \
+    DLSS5_COMPONENTS_DIR=$COMPONENTS DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
+        bash "$LAUNCHER" "$@"
 }
 
 # 2.1 list and doctor
@@ -451,11 +453,237 @@ printf '#!/bin/bash\nprintf "%%s\\n" "$*" > "%s/urlargs.txt"\n' "$WORK" > "$WORK
 chmod +x "$WORK/bin/EpicGamesLauncher"
 check 'launch epic:Boga exits 0 through the shim' \
     env PATH="$WORK/bin:$PATH" DLSS5_STEAM_ROOT=$FS DLSS5_EGLV2_DIR=$EPICD \
-        DLSS5_EPIC_ROOTS=$EROOT bash "$LAUNCHER" launch epic:Boga
+        DLSS5_EPIC_ROOTS=$EROOT DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
+        bash "$LAUNCHER" launch epic:Boga
 sleep 1
 [[ $(cat "$WORK/urlargs.txt" 2>/dev/null) == 'com.epicgames.launcher://apps/Boga?action=launch&silent=true' ]] \
     && ok 'launch: EGL URL action=launch&silent=true handed to the binary' \
     || bad 'launch: wrong or missing URL handed to the Epic binary'
+
+# ================================================================ 5. scan (unit)
+# Helpers of the scan feature, tested against fixtures (sourced lib session).
+RUNIT=$WORK/reg-unit.tsv
+
+# 5.1 title_key: alnum-lowercase folding for folder/title matches
+[[ $(title_key 'Death Stranding!!') == deathstranding \
+    && $(title_key 'Some-New_Game 2') == somenewgame2 ]] \
+    && ok 'title_key: alnum-lowercase fold' || bad 'title_key failed'
+
+# 5.2 anticheat_in_dir: EAC folder detected, clean dir rc 1
+mkdir -p "$WORK/acgame/EasyAntiCheat" "$WORK/cleangame"
+ac=$(anticheat_in_dir "$WORK/acgame") && [[ $ac == *EasyAntiCheat* ]] \
+    && ok 'anticheat_in_dir: EAC folder detected' || bad 'anticheat_in_dir: EAC not detected'
+anticheat_in_dir "$WORK/cleangame" >/dev/null 2>&1
+[[ $? -eq 1 ]] && ok 'anticheat_in_dir: clean dir returns 1' || bad 'anticheat_in_dir: false positive on a clean dir'
+
+# 5.3 upscalers_in_dir: dlss dll detected; clean dir -> '-'
+mkdir -p "$WORK/upsgame/bin"
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$WORK/upsgame/bin/nvngx_dlss.dll"
+ups=$(upscalers_in_dir "$WORK/upsgame" "$WORK/upsgame/bin")
+[[ $ups == dlss ]] && ok 'upscalers_in_dir: dlss dll detected' || bad "upscalers_in_dir got '$ups'"
+[[ $(upscalers_in_dir "$WORK/cleangame" "$WORK/cleangame") == - ]] \
+    && ok 'upscalers_in_dir: none found -> -' || bad 'upscalers_in_dir: false positive'
+
+# 5.4 detect_exename: title match wins over larger unrelated exes
+mkdir -p "$WORK/exgame"
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$WORK/exgame/SomeGame.exe"
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$WORK/exgame/zz_other.exe"
+cat "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" \
+    > "$WORK/exgame/zz_big.exe"
+[[ $(detect_exename "$WORK/exgame" 'Some Game') == SomeGame.exe ]] \
+    && ok 'detect_exename: title match beats the larger exe' || bad 'detect_exename failed'
+
+# 5.5 registry_path honors the env override
+[[ $(DLSS5_GAMES_REGISTRY=$RUNIT registry_path) == "$RUNIT" ]] \
+    && ok 'registry_path: DLSS5_GAMES_REGISTRY override' || bad 'registry_path override failed'
+
+# 5.6 load_registry folds rows into the game maps (epic vs steam routing)
+cat > "$RUNIT" <<EOF
+# comment line
+epic:UnitGame	title	Unit Test Game
+epic:UnitGame	dir	$EROOT
+epic:UnitGame	exename	UnitGame.exe
+epic:UnitGame	exclude	kernel anti-cheat binary present (UnitAntiCheat.sys)
+999000	exename	FakeGame.exe
+999000	title	Ignored Steam Title
+EOF
+DLSS5_GAMES_REGISTRY=$RUNIT load_registry
+[[ ${EPIC_GAME_TITLE[epic:UnitGame]:-} == 'Unit Test Game' \
+    && ${GAME_EXE_NAME[epic:UnitGame]:-} == UnitGame.exe \
+    && ${GAME_EXCLUDE_REASON[epic:UnitGame]:-} == *anti-cheat* \
+    && ${GAME_EXE_NAME[999000]:-} == FakeGame.exe \
+    && -z ${EPIC_GAME_TITLE[999000]:-} ]] \
+    && ok 'load_registry: rows folded, steam title rows ignored' || bad 'load_registry failed'
+[[ $(DLSS5_EPIC_ROOTS=$EROOT DLSS5_GAMES_REGISTRY=$RUNIT epic_gamedir_for epic:UnitGame) == "$EROOT" ]] \
+    && ok 'epic_gamedir_for: registry absolute dir resolves' || bad 'epic_gamedir_for: absolute branch failed'
+DLSS5_GAMES_REGISTRY=$RUNIT epic_gamedir_for epic:NoDir >/dev/null 2>&1
+[[ $? -eq 1 ]] && ok 'epic_gamedir_for: absent registry game returns 1' || bad 'epic_gamedir_for: rc wrong'
+[[ $(DLSS5_GAMES_REGISTRY=$RUNIT registry_games) == 'epic:UnitGame' ]] \
+    && ok 'registry_games: ids listed once, comments skipped' || bad 'registry_games failed'
+
+# ================================================================ 6. scan (e2e)
+# Fixtures: a cache-mapped untabled install, an anti-cheat install, a
+# legendary install outside the roots, an EGL v1 .item manifest inside a
+# wine prefix with dosdevices, and an unidentifiable folder.
+EUG=$EROOT/SomeNewGame
+EAG=$EROOT/AntiCheatNewGame
+ELG=$WORK/legdir/LegendaryGame
+EIG=$WORK/fakedrive/Games/ItemGame
+EGD=$EIG/Binaries
+mkdir -p "$EUG/Binaries" "$EAG/EasyAntiCheat" "$ELG" "$EGD" \
+         "$WORK/pfx/drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests" \
+         "$WORK/pfx/dosdevices" "$WORK/legendary"
+PE=$COMPONENTS/retoque/nvngx.dll_dlssnr.dll   # any PE x64 file stands in for an exe
+cp "$PE" "$EUG/Binaries/SomeNewGame.exe"
+cp "$PE" "$EAG/GuardGame.exe"
+cp "$PE" "$ELG/LegendaryGame.exe"
+cp "$PE" "$EGD/ItemGame.exe"
+ln -sfn "$WORK/fakedrive" "$WORK/pfx/dosdevices/c:"
+mkdir -p "$EROOT/ZZZUnknownGame"
+cp "$PE" "$EROOT/ZZZUnknownGame/game.exe"
+cat > "$EACCT/library-cache.json" <<'EOF'
+{"items":[
+ {"appId":{"appName":"Boga"}},
+ {"appId":{"appName":"UnassessedNewGame77"}},
+ {"appId":{"appName":"ScannedNewGame"},"title":"Some New Game"},
+ {"appId":{"appName":"ExcludedNewGame"},"title":"Anti Cheat New Game"}
+]}
+EOF
+cat > "$WORK/legendary/installed.json" <<EOF
+{"LegendaryGame": {"install_path": "$ELG", "title": "Legendary Scanned Game"}}
+EOF
+printf '{"AppName":"EpicItemGame","DisplayName":"Epic Item Game","InstallLocation":"C:\\\\Games\\\\ItemGame","LaunchExecutable":"Binaries\\\\ItemGame.exe"}' \
+    > "$WORK/pfx/drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests/EpicItemGame.item"
+
+# 6.1 scan discovers every fixture game and adds the new ones
+check 'scan: exits 0' run scan
+grep_out 'scan: prints its header' 'scan =='
+grep_out 'scan: steam game listed' 'Fake Game'
+grep_out 'scan: table epic game listed' 'Death Stranding'
+grep_out 'scan: cache-mapped epic install listed' 'Some New Game'
+grep_out 'scan: legendary install listed' 'Legendary Scanned Game'
+grep_out 'scan: EGL v1 .item install listed' 'Epic Item Game'
+grep_out 'scan: anti-cheat epic install listed' 'Anti Cheat New Game'
+grep_out 'scan: unidentified folder reported, not added' 'unidentified Epic install not added'
+grep_out 'scan: reports the registry path' 'registry  :'
+if awk -F'\t' '$1=="epic:ScannedNewGame" && $2=="title" && $3=="Some New Game"' "$WORK/registry.tsv" | grep -q .; then
+    ok 'registry: cache-mapped game title row'
+else
+    bad 'registry: cache-mapped game title row missing'
+fi
+if awk -F'\t' -v d="$EUG" '$1=="epic:ScannedNewGame" && $2=="dir" && $3==d' "$WORK/registry.tsv" | grep -q .; then
+    ok 'registry: cache-mapped game dir row'
+else
+    bad 'registry: cache-mapped game dir row missing'
+fi
+awk -F'\t' '$1=="epic:EpicItemGame" && $2=="exename" && $3=="ItemGame.exe"' "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: .item LaunchExecutable folded into exename' || bad 'registry: .item exename missing'
+awk -F'\t' -v d="$EGD" '$1=="epic:EpicItemGame" && $2=="exedir" && $3==d' "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: .item exe dir registered absolute' || bad 'registry: .item exedir missing'
+awk -F'\t' '$1=="epic:ExcludedNewGame" && $2=="exclude" && $3 ~ /EasyAntiCheat/' "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: scan-detected anti-cheat becomes an exclusion' || bad 'registry: anti-cheat exclusion missing'
+awk -F'\t' '$1=="999000" && $2=="exename" && $3=="FakeGame.exe"' "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: steam exename detected for verify' || bad 'registry: steam exename missing'
+awk -F'\t' '$1=="553850" && $2=="exclude"' "$WORK/registry.tsv" | grep -q . \
+    && bad 'registry: duplicate exclude row for the table-excluded game' \
+    || ok 'registry: no duplicate exclude row (table reason stands)'
+awk -F'\t' '$2 ~ /ZZZUnknownGame/' "$WORK/registry.tsv" | grep -q . \
+    && bad 'registry: unidentified folder was added' \
+    || ok 'registry: unidentified folder not added'
+shape=$(awk -F'\t' '!/^#/ && NF!=3 {bad=1} END {print bad?1:0}' "$WORK/registry.tsv")
+[[ $shape == 0 ]] \
+    && ok 'registry: every row is id/field/value' || bad 'registry: malformed rows present'
+
+# 6.2 legendary launch command: a legendary shim registers `launch`, and
+# `launch` runs it (PATH-shimmed like the EGL URL check)
+mkdir -p "$WORK/bin"
+printf '#!/bin/bash\nprintf "%%s\\n" "$*" > "%s/legargs.txt"\n' "$WORK" > "$WORK/bin/legendary"
+chmod +x "$WORK/bin/legendary"
+runshim() { # runshim <args...> — launcher with the legendary shim on PATH
+    env PATH="$WORK/bin:$PATH" DLSS5_STEAM_ROOT=$FS DLSS5_EGLV2_DIR=$EPICD \
+        DLSS5_EPIC_ROOTS=$EROOT DLSS5_LEGENDARY_DIR=$WORK/legendary \
+        DLSS5_EPIC_PREFIXES=$WORK/pfx DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
+        DLSS5_COMPONENTS_DIR=$COMPONENTS bash "$LAUNCHER" "$@"
+}
+check 'scan (shimmed) refreshes the registry with the launch command' runshim scan
+awk -F'\t' '$1=="epic:LegendaryGame" && $2=="launch" && $3=="legendary launch LegendaryGame"' \
+    "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: legendary launch command registered' || bad 'registry: launch command missing'
+check 'launch epic:LegendaryGame runs the scanned command' runshim launch epic:LegendaryGame
+sleep 1
+[[ $(cat "$WORK/legargs.txt" 2>/dev/null) == 'launch LegendaryGame' ]] \
+    && ok 'launch: legendary shim saw: launch LegendaryGame' || bad 'launch: wrong args to legendary'
+
+# 6.3 list covers the scanned games (fresh process, registry pinned by run)
+check 'list (after scan): exits 0' run list
+grep_out 'list: scanned legendary game appears' 'Legendary Scanned Game'
+grep_out 'list: epic counts include scanned games' '4 installed, 88 eligible, 36 excluded, 46 not games (170 owned items)'
+check 'list --tsv (after scan): exits 0' run list --tsv
+awk -F'\t' '$1=="epic" && $2=="epic:ScannedNewGame" && $3=="Some New Game" && $4=="eligible" && NF==5' \
+    "$WORK/last.out" | grep -q . \
+    && ok 'list --tsv: scanned game row shape intact' || bad 'list --tsv: scanned row wrong'
+awk -F'\t' '$1=="epic" && $2=="epic:ExcludedNewGame" && $4=="excluded"' "$WORK/last.out" | grep -q . \
+    && ok 'list --tsv: scan-detected exclusion shows as excluded' || bad 'list --tsv: exclusion state wrong'
+
+# 6.4 full DLSS 5 control on a scan-registered game (real components)
+SUG=$EUG/Binaries
+check 'setup epic:ScannedNewGame installs the override' run setup epic:ScannedNewGame
+[[ $(sha_of "$SUG/dxgi.dll") == "$PIN_OPTISCALER" ]] \
+    && ok 'scanned game: dxgi.dll is the pinned Retoque proxy' || bad 'scanned game: dxgi.dll hash mismatch'
+[[ $(sha_of "$SUG/nvngx_dlssnr.dll") == "$PIN_MODEL" ]] \
+    && ok 'scanned game: NR model 310.9.16 installed and pinned' || bad 'scanned game: model hash mismatch'
+[[ $(ini_get "$SUG/OptiScaler.ini" DlssNr Enabled) == true \
+    && $(ini_get "$SUG/OptiScaler.ini" DlssNr Preset) == 2 ]] \
+    && ok 'scanned game: ini keys set (Enabled=true, Preset=2)' || bad 'scanned game: ini keys wrong'
+[[ $(awk -F'\t' '$1=="status"{print $2}' "$SUG/.retoque/receipt.txt" | tail -n1) == complete ]] \
+    && ok 'scanned game: engine receipt complete' || bad 'scanned game: receipt not complete'
+check 'preset A applies on a scanned game' run preset A epic:ScannedNewGame
+[[ $(ini_get "$SUG/OptiScaler.ini" DlssNr Preset) == 1 ]] \
+    && ok 'scanned game: preset A wrote 1' || bad 'scanned game: preset A failed'
+check 'status epic:ScannedNewGame shows the evidence' run status epic:ScannedNewGame
+grep_out 'status on a scanned game shows the pinned model' '310.9.16 (pinned)'
+check 'restore epic:ScannedNewGame removes the override' run restore epic:ScannedNewGame
+[[ ! -e $SUG/dxgi.dll && ! -e $SUG/nvngx_dlssnr.dll && ! -e $SUG/.dlss5-launcher ]] \
+    && ok 'scanned game: no residue after restore' || bad 'scanned game: residue after restore'
+
+# 6.5 scan-detected anti-cheat: refused without --allow-online, allowed with it
+check_fails 'setup refuses the scan-detected anti-cheat game' 1 run setup epic:ExcludedNewGame
+grep_out 'refusal names the scan-detected reason' 'EasyAntiCheat'
+check 'setup --allow-online overrides the scan-detected exclusion' \
+    run setup epic:ExcludedNewGame --allow-online
+[[ $(sha_of "$EAG/dxgi.dll") == "$PIN_OPTISCALER" ]] \
+    && ok 'allow-online installed the pinned proxy in the anti-cheat game' || bad 'allow-online install failed'
+check 'restore of the allow-online install' run restore epic:ExcludedNewGame
+[[ ! -e $EAG/dxgi.dll && ! -e $EAG/nvngx_dlssnr.dll ]] \
+    && ok 'anti-cheat game restored clean' || bad 'anti-cheat game restore residue'
+
+# 6.6 scan is idempotent; store filters; doctor reports the new lines
+rows1=$(grep -vc '^#' "$WORK/registry.tsv")
+check 're-scan is idempotent' run scan
+rows2=$(grep -vc '^#' "$WORK/registry.tsv")
+[[ $rows1 == $rows2 ]] \
+    && ok 're-scan rewrote the same facts (no growth)' || bad "re-scan grew rows: $rows1 -> $rows2"
+check 'scan steam only: exits 0' run scan steam
+grep -q 'Epic roots' "$WORK/last.out" \
+    && bad 'scan steam printed the epic header' || ok 'scan steam skips the epic half'
+check 'scan epic only: exits 0' run scan epic
+grep -q 'Fake Game' "$WORK/last.out" \
+    && bad 'scan epic listed steam games' || ok 'scan epic skips the steam half'
+check_fails 'scan rejects an unknown store argument' 1 run scan gog
+check 'doctor reports the scan registry' run doctor
+grep_out 'doctor: registry line present' 'registry  :'
+grep_out 'doctor: legendary line present' 'legendary:'
+grep_out 'doctor: EGL .item manifest line present' 'EGL'
+
+# 6.7 prune: a vanished install drops out of the registry and the list
+rm -rf "$EUG"
+check 'scan after removal prunes the vanished game' run scan
+grep_out 'scan reports the prune' 'pruned    : 1 game(s)'
+awk -F'\t' '$1=="epic:ScannedNewGame"' "$WORK/registry.tsv" | grep -q . \
+    && bad 'prune left rows for the vanished game' || ok 'prune dropped the vanished game'
+check 'list after prune: exits 0' run list
+grep -q 'Some New Game' "$WORK/last.out" \
+    && bad 'list still shows the pruned game' || ok 'list no longer shows the pruned game'
 
 # ------------------------------------------------------------------ summary
 say ''
