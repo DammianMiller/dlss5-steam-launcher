@@ -4,7 +4,8 @@
 A thin GTK3 GUI over the validated dlss5-steam-launcher.sh CLI:
   - a top-bar status icon (AyatanaAppIndicator / Ubuntu AppIndicators)
     with a dropdown menu: launch, launch+verify, preset A/B per game,
-    refresh, doctor, status, control panel, quit
+    refresh, doctor, status, scan (adds newly installed games), control
+    panel, quit
   - a control panel window: per-game state, preset radios, and the
     Status / Launch / Verify / Refresh / Restore actions, plus a live
     output pane showing everything the launcher prints
@@ -180,8 +181,11 @@ class Panel(Gtk.Window):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_border_width(10)
 
-        for appid, name in GAMES:
-            box.pack_start(self._game_frame(appid, name), False, False, 0)
+        # per-game cards live in their own container so `scan` can rebuild
+        # them without touching the output pane
+        self.game_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.pack_start(self.game_box, False, False, 0)
+        self._build_game_frames()
 
         # ---- output pane ----
         frame = Gtk.Frame(label=" Launcher output ")
@@ -204,6 +208,20 @@ class Panel(Gtk.Window):
 
         self.add(box)
         self.connect("delete-event", self._hide)
+
+    def _build_game_frames(self):
+        for appid, name in GAMES:
+            self.game_box.pack_start(self._game_frame(appid, name),
+                                     False, False, 0)
+
+    def rebuild_games(self):
+        """Refresh the per-game cards after a scan (the output pane is kept)."""
+        for child in self.game_box.get_children():
+            self.game_box.remove(child)
+        self.preset_radios = {}
+        self.state_labels = {}
+        self._build_game_frames()
+        self.game_box.show_all()
 
     def _game_frame(self, appid, name):
         frame = Gtk.Frame(label=" %s  (appid %s) " % (name, appid))
@@ -345,14 +363,8 @@ class App:
         self.last_status = ""
         self.runner.run(["status", appid], done=done, capture=capture)
 
-    def build(self):
-        self.runner = Runner(self.output)
-        load_games()   # panel and menus read GAMES — fill it first
-
-        # ---- panel ----
-        self.panel = Panel(self.runner, self.refresh_status)
-
-        # ---- tray menu ----
+    def build_menu(self):
+        """The tray dropdown; rebuilt after a scan adds or prunes games."""
         menu = Gtk.Menu()
 
         def item(label, cb=None, submenu=None):
@@ -385,8 +397,6 @@ class App:
                 first, "Model B (Oct, default)")
             first.connect("activate", lambda _m, a=appid: self.set_preset(a, "A"))
             second.connect("activate", lambda _m, a=appid: self.set_preset(a, "B"))
-            self.tray_preset_radios = getattr(self, "tray_preset_radios", {})
-            self.tray_preset_radios[appid] = {"A": first, "B": second}
             psub.append(first)
             psub.append(second)
             ptitle = Gtk.MenuItem.new_with_label("Preset")
@@ -406,10 +416,23 @@ class App:
              lambda *_: self.runner.run(["doctor"]))
         item("List library",
              lambda *_: self.runner.run(["list"]))
+        item("Scan library (Steam + Epic)",
+             lambda *_: self.runner.run(["scan"], done=lambda: self.rebuild()))
 
         menu.append(Gtk.SeparatorMenuItem())
         item("Quit", lambda *_: Gtk.main_quit())
         menu.show_all()
+        return menu
+
+    def build(self):
+        self.runner = Runner(self.output)
+        load_games()   # panel and menus read GAMES — fill it first
+
+        # ---- panel ----
+        self.panel = Panel(self.runner, self.refresh_status)
+
+        # ---- tray menu ----
+        menu = self.build_menu()
 
         # ---- indicator ----
         if HAVE_INDICATOR:
@@ -424,6 +447,16 @@ class App:
                         "the tray icon needs ubuntu-appindicators\n")
 
         # initial state load (silent)
+        for appid, _ in GAMES:
+            self.refresh_status(appid)
+
+    def rebuild(self):
+        """After `scan`: reload the game list, menu and panel cards."""
+        load_games()
+        if self.panel:
+            self.panel.rebuild_games()
+        if self.indicator:
+            self.indicator.set_menu(self.build_menu())
         for appid, _ in GAMES:
             self.refresh_status(appid)
 
