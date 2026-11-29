@@ -21,7 +21,7 @@ cat > "$apps_dir/dlss5-tray.desktop" <<EOF
 Type=Application
 Name=DLSS 5 Tray
 GenericName=DLSS 5 override controls
-Comment=Status bar icon and control panel for the DLSS 5 launcher (Witcher 3, No Rest for the Wicked)
+Comment=Status bar icon and control panel for the DLSS 5 launcher (Steam + Epic games)
 Exec=python3 $tray --panel
 Icon=$icon
 Terminal=false
