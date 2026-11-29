@@ -14,7 +14,7 @@
 # See README.md in this folder for the full manual.
 set -euo pipefail
 
-VERSION='1.2.0'
+VERSION='1.3.0'
 PROG=${0##*/}
 
 # ------------------------------------------------------------------ pins ---
@@ -618,6 +618,12 @@ setup/refresh options:
 
 Environment:
   DLSS5_STEAM_ROOT        Force the Steam root (default: auto-detected)
+  DLSS5_STEAM_LIBS        Extra Steam library folders, ':'-separated, each
+                          holding steamapps/ (e.g. games on another drive)
+  DLSS5_STEAM_LIB_DISCOVER
+                          Mount roots auto-searched for extra Steam
+                          libraries, ':'-separated (default:
+                          /run/media:/media:/mnt; 'off' disables it)
   DLSS5_EPIC_ROOTS        Epic install roots, ':'-separated (default: the Epic
                           Games Launcher's defaultInstallDir, then ~/Games)
   DLSS5_EGLV2_DIR         Epic Games Launcher v2 data dir (default:
@@ -649,14 +655,91 @@ steam_root() {
     return 1
 }
 
-library_dirs() { # $1 = steam root -> library roots, one per line
-    local root=$1 vdf=$root/steamapps/libraryfolders.vdf d
+snap_host_path() { # $1 = a vdf path -> the real path outside the snap sandbox
+    # snap-confined Steam records host paths under /var/lib/snapd/hostfs;
+    # that prefix exists only inside the snap, the suffix is the host path
+    local p=$1 h=${1#/var/lib/snapd/hostfs}
+    if [[ $h != "$p" && -d $h ]]; then
+        printf '%s\n' "$h"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
+EXTRA_STEAM_LIBS=()        # DLSS5_STEAM_LIBS entries + auto-discovered libs
+EXTRA_STEAM_LIBS_LOADED='' # memo guard: the mount walk runs once per process
+
+discover_steam_libs() { # Steam libraries on other drives: steamapps dirs under
+    # the mount roots. A steamapps folder qualifies as a library only when it
+    # holds app manifests or a common/ tree, so stray folders are skipped.
+    local discover=${DLSS5_STEAM_LIB_DISCOVER:-/run/media:/media:/mnt}
+    local r d m ok
+    local -a roots=()
+    case $discover in off|no|0|'') return 0 ;; esac
+    IFS=: read -r -a roots <<< "$discover"
+    for r in "${roots[@]}"; do
+        if [[ -z $r || ! -d $r ]]; then continue; fi
+        while IFS= read -r d; do
+            ok=0
+            for m in "$d"/appmanifest_*.acf; do
+                if [[ -e $m ]]; then ok=1; break; fi
+            done
+            if (( ok )) || [[ -d $d/common ]]; then
+                printf '%s\n' "$(dirname "$d")"
+            fi
+        done < <(find "$r" -mindepth 2 -maxdepth 5 -type d -name steamapps 2>/dev/null)
+    done
+    return 0
+}
+
+steam_extra_libs() { # manual DLSS5_STEAM_LIBS entries + auto-discovered ones,
+    # deduped, memoized so the mount walk happens once per launcher process
+    local lib d
+    local -a manual=()
+    if [[ -z $EXTRA_STEAM_LIBS_LOADED ]]; then
+        EXTRA_STEAM_LIBS_LOADED=1
+        IFS=: read -r -a manual <<< "${DLSS5_STEAM_LIBS:-}"
+        for lib in "${manual[@]}"; do
+            if [[ -z $lib ]]; then continue; fi
+            if [[ ! -d $lib/steamapps ]]; then
+                warn "DLSS5_STEAM_LIBS entry has no steamapps/ (skipped): $lib"
+                continue
+            fi
+            EXTRA_STEAM_LIBS+=("$lib")
+        done
+        while IFS= read -r d; do
+            if [[ -z $d ]]; then continue; fi
+            EXTRA_STEAM_LIBS+=("$d")
+        done < <(discover_steam_libs)
+    fi
+    if (( ${#EXTRA_STEAM_LIBS[@]} )); then
+        printf '%s\n' "${EXTRA_STEAM_LIBS[@]}"
+    fi
+    return 0
+}
+
+library_dirs() { # $1 = steam root -> every library root, one per line: the
+    # vdf-listed folders (snap hostfs paths mapped to the real host ones),
+    # DLSS5_STEAM_LIBS entries and auto-discovered libraries, deduped,
+    # existing folders only; the root itself when nothing else is known
+    local root=$1
+    local vdf=$root/steamapps/libraryfolders.vdf d
     local -a out=()
+    local -A seen=()
     if [[ -f $vdf ]]; then
         while IFS= read -r d; do
-            [[ -n $d ]] && out+=("$d")
+            if [[ -z $d ]]; then continue; fi
+            d=$(snap_host_path "$d")
+            if [[ -n ${seen[$d]:-} || ! -d $d ]]; then continue; fi
+            seen[$d]=1
+            out+=("$d")
         done < <(sed -n 's/.*"path"[[:space:]]*"\([^"]*\)".*/\1/p' "$vdf")
     fi
+    while IFS= read -r d; do
+        if [[ -z $d || -n ${seen[$d]:-} || ! -d $d ]]; then continue; fi
+        seen[$d]=1
+        out+=("$d")
+    done < <(steam_extra_libs)
     (( ${#out[@]} )) || out+=("$root")
     printf '%s\n' "${out[@]}"
 }
@@ -1367,6 +1450,12 @@ cmd_doctor() {
     local root
     root=$(steam_root) || { warn 'no Steam root found'; root=''; }
     if [[ -n $root ]]; then
+        local -a slibs=()
+        local slib
+        while IFS= read -r slib; do
+            if [[ -n $slib ]]; then slibs+=("$slib"); fi
+        done < <(library_dirs "$root")
+        say "Steam libs: ${#slibs[@]} (${slibs[*]})"
         local ct="$root/compatibilitytools.d/$WINELAND_NAME"
         if [[ -d $ct ]]; then
             say "Wineland : $ct"
@@ -1999,6 +2088,11 @@ cmd_scan() { # scan [steam|epic] — catalog the libraries, register the new
         # ---- Steam: every installed appmanifest ----
         if root=$(steam_root); then
             say "Steam root: $root"
+            local -a slibs=()
+            while IFS= read -r lib; do
+                if [[ -n $lib ]]; then slibs+=("$lib"); fi
+            done < <(library_dirs "$root")
+            say "Steam libs: ${#slibs[@]} (${slibs[*]})"
             hr
             printf '%-10s %-34s %-9s %s\n' APPID GAME FLAGS 'EXE DIR'
             while IFS= read -r m; do

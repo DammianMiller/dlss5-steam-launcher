@@ -192,12 +192,28 @@ FS=$WORK/fakesteam
 LIB=$FS
 mkdir -p "$FS/steamapps/common/FakeGame/bin" "$FS/steamapps/common/Helldivers 2/bin" \
          "$FS/steamapps/common/Helldivers 2/EasyAntiCheat"
+# Fake Steam libraries on "other drives" (fixtures below): LIB2 is listed
+# in the vdf under the snap-confined /var/lib/snapd/hostfs prefix (as snap
+# Steam records host paths), LIB3 under its plain host path. LIB4 is not in
+# the vdf at all — the 6.8 block finds it via auto-discovery. The junk
+# steamapps folders hold neither manifests nor common/ and must be ignored.
+LIB2=$WORK/steamlib2/SteamLibrary
+LIB3=$WORK/steamlib3/SteamLibrary
+LIB4=$WORK/fakemount/removable/EXTDISK/SteamLibrary
 cat > "$FS/steamapps/libraryfolders.vdf" <<EOF
 "libraryfolders"
 {
 	"0"
 	{
 		"path"		"$FS"
+	}
+	"1"
+	{
+		"path"		"/var/lib/snapd/hostfs$LIB2"
+	}
+	"2"
+	{
+		"path"		"$LIB3"
 	}
 }
 EOF
@@ -223,6 +239,42 @@ cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$FS/steamapps/common/FakeGame/bin
 cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$FS/steamapps/common/Helldivers 2/bin/helldivers2.exe"
 EXE=$FS/steamapps/common/FakeGame/bin
 
+mkdir -p "$LIB2/steamapps/common/SecondDriveGame/bin" \
+         "$LIB3/steamapps/common/ThirdDriveGame" \
+         "$LIB4/steamapps/common/FourthDriveGame/bin" \
+         "$WORK/fakemount/removable/EMPTY/steamapps" \
+         "$WORK/steamlib-junk/steamapps"
+cat > "$LIB2/steamapps/appmanifest_777001.acf" <<EOF
+"AppState"
+{
+	"appid"		"777001"
+	"name"		"Second Drive Game"
+	"installdir"		"SecondDriveGame"
+	"StateFlags"		"4"
+}
+EOF
+cat > "$LIB3/steamapps/appmanifest_777002.acf" <<EOF
+"AppState"
+{
+	"appid"		"777002"
+	"name"		"Third Drive Game"
+	"installdir"		"ThirdDriveGame"
+	"StateFlags"		"4"
+}
+EOF
+cat > "$LIB4/steamapps/appmanifest_777003.acf" <<EOF
+"AppState"
+{
+	"appid"		"777003"
+	"name"		"Fourth Drive Game"
+	"installdir"		"FourthDriveGame"
+	"StateFlags"		"4"
+}
+EOF
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$LIB2/steamapps/common/SecondDriveGame/bin/SecondDriveGame.exe"
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$LIB3/steamapps/common/ThirdDriveGame/ThirdDriveGame.exe"
+cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$LIB4/steamapps/common/FourthDriveGame/bin/FourthDriveGame.exe"
+
 # Fake Epic Games Launcher v2 data dir (library cache with one assessed game
 # and one unassessed purchase) + a fake install root holding Death Stranding.
 EPICD=$WORK/fake-eglv2
@@ -236,7 +288,8 @@ cp "$COMPONENTS/retoque/nvngx.dll_dlssnr.dll" "$EROOT/DeathStranding/DeathStrand
 EEXE=$EROOT/DeathStranding
 
 run() { # run <args...> — invoke the launcher against the fake roots
-    DLSS5_STEAM_ROOT=$FS DLSS5_EGLV2_DIR=$EPICD DLSS5_EPIC_ROOTS=$EROOT \
+    DLSS5_STEAM_ROOT=$FS DLSS5_STEAM_LIB_DISCOVER=off \
+    DLSS5_EGLV2_DIR=$EPICD DLSS5_EPIC_ROOTS=$EROOT \
     DLSS5_LEGENDARY_DIR=$WORK/legendary DLSS5_EPIC_PREFIXES=$WORK/pfx \
     DLSS5_COMPONENTS_DIR=$COMPONENTS DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
         bash "$LAUNCHER" "$@"
@@ -521,6 +574,44 @@ DLSS5_GAMES_REGISTRY=$RUNIT epic_gamedir_for epic:NoDir >/dev/null 2>&1
 [[ $(DLSS5_GAMES_REGISTRY=$RUNIT registry_games) == 'epic:UnitGame' ]] \
     && ok 'registry_games: ids listed once, comments skipped' || bad 'registry_games failed'
 
+# 5.7 snap_host_path: the snap hostfs prefix maps to the real host path
+[[ $(snap_host_path "/var/lib/snapd/hostfs$LIB2") == "$LIB2" ]] \
+    && ok 'snap_host_path: hostfs-prefixed vdf path mapped to the host path' \
+    || bad 'snap_host_path: hostfs mapping failed'
+[[ $(snap_host_path "$LIB3") == "$LIB3" ]] \
+    && ok 'snap_host_path: plain path kept' || bad 'snap_host_path: mangled a plain path'
+[[ $(snap_host_path /var/lib/snapd/hostfs/nosuchdir) == /var/lib/snapd/hostfs/nosuchdir ]] \
+    && ok 'snap_host_path: missing host path left as-is' || bad 'snap_host_path: invented a path'
+
+# 5.8 library_dirs: vdf libraries (snap path mapped) + manual extras, deduped
+EXTRA_STEAM_LIBS=(); EXTRA_STEAM_LIBS_LOADED=''   # reset the per-process memo
+libs=$(DLSS5_STEAM_LIB_DISCOVER=off DLSS5_STEAM_LIBS="$LIB4" library_dirs "$FS" | tr '\n' ' ')
+[[ $libs == "$FS $LIB2 $LIB3 $LIB4 " ]] \
+    && ok 'library_dirs: vdf libs (snap path mapped) + manual lib merged in order' \
+    || bad "library_dirs: merge wrong ('$libs')"
+EXTRA_STEAM_LIBS=(); EXTRA_STEAM_LIBS_LOADED=''
+libs=$(DLSS5_STEAM_LIB_DISCOVER=off DLSS5_STEAM_LIBS="$LIB4:$LIB3:$WORK/not-a-lib" \
+      library_dirs "$FS" 2>/dev/null | tr '\n' ' ')
+[[ $libs == "$FS $LIB2 $LIB3 $LIB4 " ]] \
+    && ok 'library_dirs: colon extras deduped against the vdf, bad entry skipped' \
+    || bad "library_dirs: extra handling wrong ('$libs')"
+EXTRA_STEAM_LIBS=(); EXTRA_STEAM_LIBS_LOADED=''
+libs=$(DLSS5_STEAM_LIB_DISCOVER=off library_dirs "$WORK/steamlib-junk" | tr '\n' ' ')
+[[ $libs == "$WORK/steamlib-junk " ]] \
+    && ok 'library_dirs: root fallback when the vdf is absent' \
+    || bad "library_dirs: fallback wrong ('$libs')"
+EXTRA_STEAM_LIBS=(); EXTRA_STEAM_LIBS_LOADED=''
+
+# 5.9 discover_steam_libs: a mounted library is found, junk steamapps skipped
+disc=$(DLSS5_STEAM_LIB_DISCOVER=$WORK/fakemount discover_steam_libs | tr '\n' ' ')
+[[ $disc == "$LIB4 " ]] \
+    && ok 'discover_steam_libs: mounted library found, empty steamapps skipped' \
+    || bad "discover_steam_libs: got '$disc'"
+[[ -z $(DLSS5_STEAM_LIB_DISCOVER=off discover_steam_libs) ]] \
+    && ok 'discover_steam_libs: off disables discovery' || bad 'discover off failed'
+[[ -z $(DLSS5_STEAM_LIB_DISCOVER=$WORK/nosuchroot discover_steam_libs) ]] \
+    && ok 'discover_steam_libs: missing root ignored' || bad 'discover missing root failed'
+
 # ================================================================ 6. scan (e2e)
 # Fixtures: a cache-mapped untabled install, an anti-cheat install, a
 # legendary install outside the roots, an EGL v1 .item manifest inside a
@@ -600,7 +691,8 @@ mkdir -p "$WORK/bin"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" > "%s/legargs.txt"\n' "$WORK" > "$WORK/bin/legendary"
 chmod +x "$WORK/bin/legendary"
 runshim() { # runshim <args...> — launcher with the legendary shim on PATH
-    env PATH="$WORK/bin:$PATH" DLSS5_STEAM_ROOT=$FS DLSS5_EGLV2_DIR=$EPICD \
+    env PATH="$WORK/bin:$PATH" DLSS5_STEAM_ROOT=$FS DLSS5_STEAM_LIB_DISCOVER=off \
+        DLSS5_EGLV2_DIR=$EPICD \
         DLSS5_EPIC_ROOTS=$EROOT DLSS5_LEGENDARY_DIR=$WORK/legendary \
         DLSS5_EPIC_PREFIXES=$WORK/pfx DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
         DLSS5_COMPONENTS_DIR=$COMPONENTS bash "$LAUNCHER" "$@"
@@ -684,6 +776,54 @@ awk -F'\t' '$1=="epic:ScannedNewGame"' "$WORK/registry.tsv" | grep -q . \
 check 'list after prune: exits 0' run list
 grep -q 'Some New Game' "$WORK/last.out" \
     && bad 'list still shows the pruned game' || ok 'list no longer shows the pruned game'
+
+# 6.8 multi-drive Steam libraries: vdf (snap hostfs path), manual env,
+# auto-discovery — games on every drive get the full treatment
+check 'scan lists games from every vdf library' run scan
+grep_out 'scan: second-drive game listed' 'Second Drive Game'
+grep_out 'scan: third-drive game listed' 'Third Drive Game'
+grep_out 'scan: reports the vdf library count' 'Steam libs: 3'
+awk -F'\t' -v d="$LIB2/steamapps/common/SecondDriveGame" \
+    '$1=="777001" && $2=="dir" && $3==d' "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: second-drive dir row points at its own library' \
+    || bad 'registry: second-drive dir row missing/wrong'
+awk -F'\t' '$1=="777001" && $2=="title" && $3=="Second Drive Game"' \
+    "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: second-drive title row' || bad 'registry: second-drive title missing'
+check 'setup 777001 installs on the second-drive library' run setup 777001
+[[ $(sha_of "$LIB2/steamapps/common/SecondDriveGame/bin/dxgi.dll") == "$PIN_OPTISCALER" ]] \
+    && ok 'multi-library: pinned proxy deployed in the second-drive game' \
+    || bad 'multi-library: proxy missing in the second-drive game'
+check 'restore 777001 cleans the second-drive game' run restore 777001
+[[ ! -e $LIB2/steamapps/common/SecondDriveGame/bin/dxgi.dll ]] \
+    && ok 'multi-library: second-drive game restored clean' \
+    || bad 'multi-library: residue after restore'
+rundisc() { # rundisc <args...> — like run() but with library auto-discovery
+    env DLSS5_STEAM_ROOT=$FS DLSS5_STEAM_LIB_DISCOVER=$WORK/fakemount \
+        DLSS5_EGLV2_DIR=$EPICD DLSS5_EPIC_ROOTS=$EROOT \
+        DLSS5_LEGENDARY_DIR=$WORK/legendary DLSS5_EPIC_PREFIXES=$WORK/pfx \
+        DLSS5_COMPONENTS_DIR=$COMPONENTS DLSS5_GAMES_REGISTRY=$WORK/registry.tsv \
+        bash "$LAUNCHER" "$@"
+}
+check 'scan with discovery enabled: exits 0' rundisc scan
+grep_out 'discovery: fourth-drive game listed' 'Fourth Drive Game'
+grep_out 'discovery: reports 4 libraries' 'Steam libs: 4'
+awk -F'\t' '$1=="777003" && $2=="title" && $3=="Fourth Drive Game"' \
+    "$WORK/registry.tsv" | grep -q . \
+    && ok 'registry: discovered fourth-drive game added' \
+    || bad 'registry: discovered game missing'
+n=$(awk -F'\t' '$1=="777001" && $2=="title"' "$WORK/registry.tsv" | wc -l)
+[[ $n -eq 1 ]] \
+    && ok 'registry: vdf + discovery dedupe leaves one row per game' \
+    || bad "registry: duplicate rows for 777001 ($n)"
+rows_a=$(grep -vc '^#' "$WORK/registry.tsv")
+check 're-scan with discovery is idempotent' rundisc scan
+rows_b=$(grep -vc '^#' "$WORK/registry.tsv")
+[[ $rows_a == $rows_b ]] \
+    && ok 'discovery re-scan: registry stable' \
+    || bad "discovery re-scan grew rows ($rows_a -> $rows_b)"
+check 'doctor with discovery reports every steam library' rundisc doctor
+grep_out 'doctor: steam libraries line lists all four' 'Steam libs: 4'
 
 # ------------------------------------------------------------------ summary
 say ''

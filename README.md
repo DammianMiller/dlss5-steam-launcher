@@ -103,6 +103,18 @@ hand-maintaining the table:
   the game from the override unless `--allow-online`) and upscaler evidence
   (`nvngx_dlss*`, Streamline `sl.*`, `ffx_*`, `libxess*` DLLs), shown in the
   catalog's FLAGS column.
+- **Multiple drives / other locations**: a Steam library on another drive is
+  picked up three ways — the `libraryfolders.vdf` list (paths recorded by
+  snap-confined Steam under `/var/lib/snapd/hostfs/` are mapped back to the
+  real host path), auto-discovery of `steamapps` folders under the mount
+  roots `/run/media`, `/media`, `/mnt` (a candidate counts only with app
+  manifests or a `common/` tree inside), and manual entries via
+  `DLSS5_STEAM_LIBS` (colon-separated). Auto-discovery can be turned off or
+  re-aimed with `DLSS5_STEAM_LIB_DISCOVER` (`off`, or a colon-separated list
+  of roots; default `/run/media:/media:/mnt`). The Steam root itself is
+  `DLSS5_STEAM_ROOT`. `scan` and `doctor` print the resulting list
+  (`Steam libs: N (...)`), and games found on any drive get the full
+  setup/status/preset/restore treatment.
 - **Epic**: three discovery paths, so a game is found no matter which launcher
   installed it —
   1. **EGL v2 install roots** (the launcher's `defaultInstallDir`, then
@@ -318,9 +330,15 @@ scan-detected anti-cheat exclusion, a legendary install with its launch
 command, an EGL v1 `.item` manifest mapped through `dosdevices`, and an
 unidentified folder that is reported but never added; the registry shape,
 idempotent re-scan, store filters, the prune of a vanished install, and a
-full setup→preset→status→restore round-trip on a scanned game. Every harness
-run pins `DLSS5_GAMES_REGISTRY` (and the legendary/prefix dirs) to the
-scratch dir, so no real library state ever leaks in.
+full setup→preset→status→restore round-trip on a scanned game. Multi-drive
+Steam libraries are covered as units (snap `hostfs` path mapping, library
+merging and dedup, mount-root discovery) and end-to-end: a second library
+listed in the vdf under the snap-confined prefix, a third under its plain
+path, a fourth found only by mount-root auto-discovery, junk `steamapps`
+folders skipped, and a setup→restore round-trip on a game on the second
+drive. Every harness run pins `DLSS5_GAMES_REGISTRY`, the legendary/prefix
+dirs and the Steam library auto-discovery to the scratch dir, so no real
+library state ever leaks in.
 
 ```bash
 bash test-dlss5-launcher.sh   # exit 0 = all checks passed
